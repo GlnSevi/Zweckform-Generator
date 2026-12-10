@@ -77,6 +77,20 @@ Seite – als **STL-Datei** für den 3D-Drucker:
   fertigen Druck nicht sichtbar – das Programm warnt in dem Fall
 - Die STL-Datei einfach im Slicer öffnen (z. B. **OrcaSlicer**) und drucken
 
+### Schildart „Fach-Schild (Kasten, von–bis, Marke)“
+
+Oben umschaltbar zwischen **Große Zahl** und **Fach-Schild**. Das Fach-Schild
+(Standard **300 × 200 mm**) hat drei Zeilen, alle mittig:
+
+1. oben der **Kasten** mit Regal/Feld (z. B. `C 05`) – Rahmen um den Text
+2. in der Mitte **von–bis** (z. B. `11 bis 15`)
+3. unten optional ein **Marken-Hinweis** (z. B. `OETIKER`), mit Trennlinie darüber
+
+Eingabe **je Zeile ein Schild**: `Kasten | von-bis | Marke`, z. B.
+`C 05 | 11-15 | OETIKER` oder `C 06 | 1 bis 10` (von–bis und Marke dürfen fehlen).
+Schrifthöhe je Zeile einstellbar; zu lange Texte werden passend verkleinert.
+Dateiname: `Fachschild_C05_11-15.stl`.
+
 ## Reiter „Frei / Excel“
 
 1. **Excel-Datei öffnen…** und das gewünschte **Arbeitsblatt** wählen

@@ -310,18 +310,154 @@ def sign_digit_ref_height():
     return max(1.0, y1 - y0)
 
 
+def sign_border_contours(o):
+    """Eingefräster Rahmen (zwei Umrisse = Ring) oder leere Liste."""
+    w, h = o["width"], o["height"]
+    if not o["border"]:
+        return []
+    a = SIGN_BORDER_INSET
+    b = SIGN_BORDER_INSET + SIGN_BORDER_LINE
+    if w > 2 * (b + 5) and h > 2 * (b + 5):
+        rc = min(o["radius"], w / 2, h / 2)
+        return [rounded_rect(a, a, w - a, h - a, rc - a),
+                rounded_rect(b, b, w - b, h - b, rc - b)]
+    return []
+
+
+# ---------------------------------------------------------------- Fach-Schild (Kasten / von–bis / Marke)
+FACH_BOX_PAD = 0.35         # Innenabstand des Kastens, Anteil der Schrifthöhe
+FACH_BOX_LINE = 0.09        # Linienstärke des Kastens, Anteil der Schrifthöhe
+FACH_LINE_GAP = 0.45        # Zeilenabstand, Anteil der jeweils größeren Schrifthöhe
+FACH_SEP_LINE = 2.5         # mm: Trennlinie über der Marke
+
+
+def parse_fach_lines(raw):
+    """Je Zeile ein Fach-Schild:  „C 05 | 11-15 | OETIKER“.
+
+    1. Feld: Text im Kasten, 2. Feld: von–bis (11-15, 11–15 oder „11 bis 15“,
+    auch nur eine Zahl), 3. Feld: Marke/Hinweis. Feld 2 und 3 sind optional.
+    """
+    items = []
+    for line in str(raw or "").splitlines():
+        parts = [p.strip() for p in line.split("|")]
+        if not parts or not parts[0]:
+            continue
+        vb = parts[1] if len(parts) > 1 else ""
+        m = re.fullmatch(r"(\w+)\s*(?:-|–|bis)\s*(\w+)", vb, flags=re.IGNORECASE)
+        if m:
+            vb = f"{m.group(1)} bis {m.group(2)}"
+        brand = " ".join(p for p in parts[2:] if p)
+        items.append({"box": parts[0], "vb": vb, "brand": brand})
+    return items
+
+
+def fach_file_stem(item):
+    stem = item["box"] + ("_" + item["vb"].replace(" bis ", "-") if item["vb"] else "")
+    return re.sub(r"[^A-Za-z0-9_-]+", "", stem.replace(" ", "")) or "Schild"
+
+
+def _place_line(text, cap_mm, x_center, baseline):
+    """Textumrisse so platzieren, dass die Ziffernhöhe = cap_mm ist und die
+    Grundlinie auf „baseline“ liegt (Platten-mm, y nach oben)."""
+    glyphs = sign_text_contours(text)
+    if not glyphs:
+        return [], 0.0
+    r0, r1 = _contour_bounds(sign_text_contours("0"))[1::2]   # Oberkante/Grundlinie der „0“
+    scale = cap_mm / max(1.0, r1 - r0)
+    x0, _, x1, _ = _contour_bounds(glyphs)
+    off_x = x_center - (x0 + x1) / 2 * scale
+    return [[(x * scale + off_x, baseline - (y - r1) * scale) for x, y in poly]
+            for poly in glyphs], (x1 - x0) * scale
+
+
+def _text_width(text, cap_mm):
+    glyphs = sign_text_contours(text)
+    if not glyphs:
+        return 0.0
+    r0, r1 = _contour_bounds(sign_text_contours("0"))[1::2]
+    x0, _, x1, _ = _contour_bounds(glyphs)
+    return (x1 - x0) * cap_mm / max(1.0, r1 - r0)
+
+
+def fach_engrave_contours(item, o):
+    """Fach-Schild: Kasten mit Text oben, „von bis“ in der Mitte, Marke unten."""
+    w, h = o["width"], o["height"]
+    contours = sign_border_contours(o)
+    inset = SIGN_TEXT_GAP + (SIGN_BORDER_INSET + SIGN_BORDER_LINE if o["border"] else 0)
+    avail_w = max(10.0, w - 2 * inset)
+    avail_h = max(10.0, h - 2 * inset)
+
+    f_box, f_vb, f_br = o["f_box"], o["f_vb"], o["f_brand"]
+    box, vb, brand = item["box"], item["vb"], item["brand"]
+
+    # zu breite Zeilen einzeln passend verkleinern
+    pad, line = f_box * FACH_BOX_PAD, f_box * FACH_BOX_LINE
+    bw = _text_width(box, f_box) + 2 * (pad + line)
+    if bw > avail_w:
+        f_box *= avail_w / bw
+    if vb and _text_width(vb, f_vb) > avail_w:
+        f_vb *= avail_w / _text_width(vb, f_vb)
+    if brand and _text_width(brand, f_br) > avail_w:
+        f_br *= avail_w / _text_width(brand, f_br)
+
+    def stack(fb, fv, fbr):
+        """Höhen der Zeilen (von oben): Kasten, von–bis, Marke inkl. Abstände."""
+        p, l = fb * FACH_BOX_PAD, fb * FACH_BOX_LINE
+        rows = [("box", fb + 2 * (p + l))]
+        if vb:
+            rows.append(("vb", fv * 1.2))            # Platz für Unterlängen
+        if brand:
+            rows.append(("brand", fbr * 1.2))
+        gaps = [FACH_LINE_GAP * max(fb, fv if vb else 0, fbr if brand else 0)] * (len(rows) - 1)
+        return rows, gaps
+
+    rows, gaps = stack(f_box, f_vb, f_br)
+    total = sum(r[1] for r in rows) + sum(gaps)
+    if total > avail_h:                              # zu hoch -> alles verkleinern
+        k = avail_h / total
+        f_box, f_vb, f_br = f_box * k, f_vb * k, f_br * k
+        rows, gaps = stack(f_box, f_vb, f_br)
+        total = sum(r[1] for r in rows) + sum(gaps)
+
+    cx = w / 2
+    y = h / 2 + total / 2                            # Oberkante des Stapels
+    for i, (kind, rh) in enumerate(rows):
+        if kind == "box":
+            pad, line = f_box * FACH_BOX_PAD, f_box * FACH_BOX_LINE
+            glyphs, tw = _place_line(box, f_box, cx, y - line - pad - f_box)
+            bw2 = tw / 2 + pad + line
+            contours.append(rounded_rect(cx - bw2, y - rh, cx + bw2, y, line * 1.5))
+            contours.append(rounded_rect(cx - bw2 + line, y - rh + line,
+                                         cx + bw2 - line, y - line, line * 0.5))
+            contours += glyphs
+        elif kind == "vb":
+            contours += _place_line(vb, f_vb, cx, y - f_vb)[0]
+        else:
+            if o["border"]:                          # Trennlinie über der Marke
+                g = gaps[i - 1] / 2 + FACH_SEP_LINE / 2
+                x0 = SIGN_BORDER_INSET + SIGN_BORDER_LINE + SIGN_TEXT_GAP / 2
+                contours.append([(x0, y + g - FACH_SEP_LINE), (w - x0, y + g - FACH_SEP_LINE),
+                                 (w - x0, y + g), (x0, y + g)])
+            contours += _place_line(brand, f_br, cx, y - f_br)[0]
+        y -= rh + (gaps[i] if i < len(gaps) else 0)
+
+    # nach sichtbarer Schrift senkrecht mittig ausrichten (ohne Marke rutscht
+    # so alles in die Mitte, ungenutzter Platz für Unterlängen zählt nicht)
+    n_border = len(sign_border_contours(o))
+    ink = contours[n_border:]
+    if ink:
+        _, y0, _, y1 = _contour_bounds(ink)
+        dy = h / 2 - (y0 + y1) / 2
+        contours[n_border:] = [[(x, yy + dy) for x, yy in poly] for poly in ink]
+    return contours
+
+
 def sign_engrave_contours(text, o):
     """Alle einzufräsenden Umrisse in Platten-Millimetern (x rechts, y nach oben)."""
+    if isinstance(text, dict):
+        return fach_engrave_contours(text, o)
     w, h = o["width"], o["height"]
-    contours = []
-
-    if o["border"]:
-        a = SIGN_BORDER_INSET
-        b = SIGN_BORDER_INSET + SIGN_BORDER_LINE
-        if w > 2 * (b + 5) and h > 2 * (b + 5):
-            rc = min(o["radius"], w / 2, h / 2)
-            contours.append(rounded_rect(a, a, w - a, h - a, rc - a))
-            contours.append(rounded_rect(b, b, w - b, h - b, rc - b))
+    contours = sign_border_contours(o)
 
     glyphs = sign_text_contours(text)
     if glyphs:
@@ -594,7 +730,15 @@ class App(tk.Tk):
             "s_radius": tk.StringVar(value="20"),
             "s_border": tk.BooleanVar(value=True),
             "s_holes":  tk.BooleanVar(value=True),
+            # Schildart: „zahl“ = große Zahl, „fach“ = Kasten / von–bis / Marke
+            "s_kind":   tk.StringVar(value="zahl"),
+            "f_width":  tk.StringVar(value="300"),
+            "f_height": tk.StringVar(value="200"),
+            "f_box":    tk.StringVar(value="40"),
+            "f_vb":     tk.StringVar(value="30"),
+            "f_brand":  tk.StringVar(value="22"),
         }
+        self.fach_saved = "C 05 | 11-15 | OETIKER"
         self.load_settings()
         self.build_ui()
         for var in self.vars.values():
@@ -619,6 +763,8 @@ class App(tk.Tk):
             self.tray_fields = data.get("trays", {})
             self.freitext_saved = str(data.get("freitext", ""))
             self.free_settings = data.get("free_labels", {})
+            if "fach_text" in data:
+                self.fach_saved = str(data["fach_text"])
             for k, v in data.items():
                 if k in self.vars:
                     self.vars[k].set(v)
@@ -633,6 +779,8 @@ class App(tk.Tk):
             data = self.opts()
             for k, v in self.svars.items():
                 data[k] = bool(v.get()) if isinstance(v, tk.BooleanVar) else v.get()
+            data["fach_text"] = (self.fach_text.get("1.0", "end").rstrip("\n")
+                                 if hasattr(self, "fach_text") else self.fach_saved)
             data["trays"] = self.tray_fields
             data["free_labels"] = (self.free_tab.settings() if hasattr(self, "free_tab")
                                    else self.free_settings)
@@ -817,26 +965,22 @@ class App(tk.Tk):
         form.grid(row=0, column=0, sticky="ns")
         r = 0
 
-        ttk.Label(form, text="Große Schilder zum Markieren der Regale – als STL-Datei "
-                             "für den 3D-Drucker. Die Zahl wird vertieft eingelassen "
+        ttk.Label(form, text="Schilder zum Markieren der Regale – als STL-Datei "
+                             "für den 3D-Drucker. Schrift wird vertieft eingelassen "
                              "und lässt sich so sauber einfärben.",
                   wraplength=280, foreground="#444").grid(row=r, column=0, sticky="w"); r += 1
 
-        ttk.Label(form, text="Buchstabe davor (optional):").grid(row=r, column=0, sticky="w", pady=(10, 1)); r += 1
-        ttk.Entry(form, textvariable=self.svars["s_prefix"], width=8).grid(row=r, column=0, sticky="w"); r += 1
+        kind_row = ttk.Frame(form)
+        kind_row.grid(row=r, column=0, sticky="w", pady=(8, 0)); r += 1
+        ttk.Radiobutton(kind_row, text="Große Zahl", value="zahl",
+                        variable=self.svars["s_kind"]).pack(side="left")
+        ttk.Radiobutton(kind_row, text="Fach-Schild (Kasten, von–bis, Marke)", value="fach",
+                        variable=self.svars["s_kind"]).pack(side="left", padx=(10, 0))
 
-        ttk.Label(form, text="Zahl von – bis (je Zahl ein Schild):").grid(row=r, column=0, sticky="w", pady=(8, 1)); r += 1
-        box = ttk.Frame(form)
-        box.grid(row=r, column=0, sticky="w"); r += 1
-        ttk.Spinbox(box, from_=0, to=999, textvariable=self.svars["s_from"], width=5).pack(side="left")
-        ttk.Label(box, text=" – ").pack(side="left")
-        ttk.Spinbox(box, from_=0, to=999, textvariable=self.svars["s_to"], width=5).pack(side="left")
-
-        def pair_row(label, items, pady=(8, 1)):
-            nonlocal r
-            ttk.Label(form, text=label).grid(row=r, column=0, sticky="w", pady=pady); r += 1
-            row = ttk.Frame(form)
-            row.grid(row=r, column=0, sticky="w"); r += 1
+        def pair_row(parent, row_no, label, items, pady=(8, 1)):
+            ttk.Label(parent, text=label).grid(row=row_no, column=0, sticky="w", pady=pady)
+            row = ttk.Frame(parent)
+            row.grid(row=row_no + 1, column=0, sticky="w")
             for text, key, width, values in items:
                 ttk.Label(row, text=text).pack(side="left", padx=(0, 3))
                 if values:
@@ -844,15 +988,54 @@ class App(tk.Tk):
                                  textvariable=self.svars[key]).pack(side="left", padx=(0, 10))
                 else:
                     ttk.Entry(row, textvariable=self.svars[key], width=width).pack(side="left", padx=(0, 10))
+            return row_no + 2
 
-        pair_row("Führende Nullen / Schrifthöhe:", [
+        # --- Schildart „Große Zahl“
+        self.zahl_frame = ttk.Frame(form)
+        self.zahl_frame.grid(row=r, column=0, sticky="w")
+        self.fach_frame = ttk.Frame(form)
+        self.fach_frame.grid(row=r, column=0, sticky="w"); r += 1
+
+        zf, zr = self.zahl_frame, 0
+        ttk.Label(zf, text="Buchstabe davor (optional):").grid(row=zr, column=0, sticky="w", pady=(10, 1)); zr += 1
+        ttk.Entry(zf, textvariable=self.svars["s_prefix"], width=8).grid(row=zr, column=0, sticky="w"); zr += 1
+        ttk.Label(zf, text="Zahl von – bis (je Zahl ein Schild):").grid(row=zr, column=0, sticky="w", pady=(8, 1)); zr += 1
+        box = ttk.Frame(zf)
+        box.grid(row=zr, column=0, sticky="w"); zr += 1
+        ttk.Spinbox(box, from_=0, to=999, textvariable=self.svars["s_from"], width=5).pack(side="left")
+        ttk.Label(box, text=" – ").pack(side="left")
+        ttk.Spinbox(box, from_=0, to=999, textvariable=self.svars["s_to"], width=5).pack(side="left")
+        zr = pair_row(zf, zr, "Führende Nullen / Schrifthöhe:", [
             ("Stellen", "s_pad", 3, ["1", "2", "3"]),
             ("Schrift (mm)", "s_fontmm", 5, None)])
-        pair_row("Platte Breite × Höhe / Ecken-Radius (mm):", [
+        zr = pair_row(zf, zr, "Platte Breite × Höhe (mm):", [
             ("Breite", "s_width", 5, None),
-            ("Höhe", "s_height", 5, None),
-            ("Radius", "s_radius", 4, None)])
-        pair_row("Dicke / Vertiefung der Zahl (mm):", [
+            ("Höhe", "s_height", 5, None)])
+
+        # --- Schildart „Fach-Schild“
+        ff, fr = self.fach_frame, 0
+        ttk.Label(ff, text="Je Zeile ein Schild:  Kasten | von-bis | Marke").grid(
+            row=fr, column=0, sticky="w", pady=(10, 1)); fr += 1
+        self.fach_text = tk.Text(ff, width=36, height=6, undo=True)
+        self.fach_text.grid(row=fr, column=0, sticky="w"); fr += 1
+        if self.fach_saved.strip():
+            self.fach_text.insert("1.0", self.fach_saved.rstrip("\n"))
+        self.fach_text.edit_modified(False)
+        self.fach_text.bind("<<Modified>>", self.on_fach_change)
+        ttk.Label(ff, text="z. B.  C 05 | 11-15 | OETIKER\n"
+                           "von-bis und Marke dürfen fehlen:  C 06 | 1-10",
+                  foreground="#777", justify="left").grid(row=fr, column=0, sticky="w", pady=(2, 0)); fr += 1
+        fr = pair_row(ff, fr, "Schrifthöhe (mm):", [
+            ("Kasten", "f_box", 4, None),
+            ("von-bis", "f_vb", 4, None),
+            ("Marke", "f_brand", 4, None)])
+        fr = pair_row(ff, fr, "Platte Breite × Höhe (mm):", [
+            ("Breite", "f_width", 5, None),
+            ("Höhe", "f_height", 5, None)])
+        self.update_sign_kind()
+
+        r = pair_row(form, r, "Ecken-Radius / Dicke / Vertiefung der Schrift (mm):", [
+            ("Radius", "s_radius", 4, None),
             ("Dicke", "s_thick", 5, None),
             ("Vertiefung", "s_depth", 5, None)])
 
@@ -889,16 +1072,35 @@ class App(tk.Tk):
         self.sign_caption = ttk.Label(right, text="", foreground="#444")
         self.sign_caption.pack(pady=(4, 0))
 
+    def update_sign_kind(self):
+        if self.svars["s_kind"].get() == "fach":
+            self.zahl_frame.grid_remove()
+            self.fach_frame.grid()
+        else:
+            self.fach_frame.grid_remove()
+            self.zahl_frame.grid()
+
+    def on_fach_change(self, _event=None):
+        if self.fach_text.edit_modified():
+            self.fach_text.edit_modified(False)
+            self.refresh_signs()
+
     def sign_opts(self):
         g = self.svars
+        fach = g["s_kind"].get() == "fach"
+        wkey, hkey = ("f_width", "f_height") if fach else ("s_width", "s_height")
         return {
+            "kind":   "fach" if fach else "zahl",
             "prefix": g["s_prefix"].get().strip().upper(),
             "nfrom":  g["s_from"].get(),
             "nto":    g["s_to"].get(),
             "pad":    max(1, parse_int(g["s_pad"].get(), 2)),
             "fontmm": max(10.0, parse_float(g["s_fontmm"].get(), 160.0)),
-            "width":  max(40.0, parse_float(g["s_width"].get(), 300.0)),
-            "height": max(40.0, parse_float(g["s_height"].get(), 300.0)),
+            "f_box":  max(5.0, parse_float(g["f_box"].get(), 40.0)),
+            "f_vb":   max(5.0, parse_float(g["f_vb"].get(), 30.0)),
+            "f_brand": max(5.0, parse_float(g["f_brand"].get(), 22.0)),
+            "width":  max(40.0, parse_float(g[wkey].get(), 300.0)),
+            "height": max(40.0, parse_float(g[hkey].get(), 200.0 if fach else 300.0)),
             "thick":  max(1.0, parse_float(g["s_thick"].get(), 4.0)),
             "depth":  max(0.0, parse_float(g["s_depth"].get(), 0.6)),
             "radius": max(0.0, parse_float(g["s_radius"].get(), 20.0)),
@@ -908,8 +1110,15 @@ class App(tk.Tk):
 
     def refresh_signs(self):
         o = self.sign_opts()
-        self.sign_texts = [o["prefix"] + str(n).zfill(o["pad"])
-                           for n in make_range(o["nfrom"], o["nto"])]
+        if hasattr(self, "zahl_frame"):
+            self.update_sign_kind()
+        if o["kind"] == "fach":
+            raw = (self.fach_text.get("1.0", "end") if hasattr(self, "fach_text")
+                   else self.fach_saved)
+            self.sign_texts = parse_fach_lines(raw)
+        else:
+            self.sign_texts = [o["prefix"] + str(n).zfill(o["pad"])
+                               for n in make_range(o["nfrom"], o["nto"])]
         self.sign_index = max(0, min(self.sign_index, len(self.sign_texts) - 1))
 
         depth = min(o["depth"], o["thick"] - SIGN_MIN_FLOOR)
@@ -977,8 +1186,15 @@ class App(tk.Tk):
         depth = min(o["depth"], o["thick"] - SIGN_MIN_FLOOR)
         extra = f" · 2 Löcher Ø {fmt(SIGN_HOLE_D)} mm" if o["holes"] else ""
         self.sign_caption.config(
-            text=f"Regalschild_{text}.stl · {fmt(o['width'])} × {fmt(o['height'])} × "
-                 f"{fmt(o['thick'])} mm · Zahl {fmt(depth)} mm vertieft{extra}")
+            text=f"{self.sign_filename(text)} · {fmt(o['width'])} × {fmt(o['height'])} × "
+                 f"{fmt(o['thick'])} mm · Schrift {fmt(depth)} mm vertieft{extra}")
+
+    @staticmethod
+    def sign_filename(text):
+        if isinstance(text, dict):
+            return f"Fachschild_{fach_file_stem(text)}.stl"
+        clean = re.sub(r"[^A-Za-z0-9_-]+", "", text) or "Schild"
+        return f"Regalschild_{clean}.stl"
 
     def do_export_stl(self):
         if win32gui is None:
@@ -992,12 +1208,10 @@ class App(tk.Tk):
         o = self.sign_opts()
         texts = list(self.sign_texts)
         if not texts:
-            messagebox.showerror(APP_TITLE, "Keine Schilder – bitte den Zahlenbereich prüfen.")
+            messagebox.showerror(APP_TITLE, "Keine Schilder – bitte den Zahlenbereich "
+                                            "bzw. die Zeilen prüfen.")
             return
-
-        def filename(text):
-            clean = re.sub(r"[^A-Za-z0-9_-]+", "", text) or "Schild"
-            return f"Regalschild_{clean}.stl"
+        filename = self.sign_filename
 
         if len(texts) == 1:
             path = filedialog.asksaveasfilename(
@@ -1011,7 +1225,14 @@ class App(tk.Tk):
                 title=f"Ordner für {len(texts)} STL-Dateien wählen")
             if not folder:
                 return
-            targets = [(t, os.path.join(folder, filename(t))) for t in texts]
+            targets, used = [], set()
+            for t in texts:
+                name, n = filename(t), 2
+                while name.lower() in used:            # gleiche Namen nicht überschreiben
+                    name = filename(t)[:-4] + f"_{n}.stl"
+                    n += 1
+                used.add(name.lower())
+                targets.append((t, os.path.join(folder, name)))
 
         self.config(cursor="watch")
         self.update_idletasks()
