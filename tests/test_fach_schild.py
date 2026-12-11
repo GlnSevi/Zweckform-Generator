@@ -30,6 +30,24 @@ class FachMeshTest(unittest.TestCase):
         item = L.parse_fach_lines("C 05 | 11-15 | OETIKER")[0]
         self.assertGreater(len(L.build_sign_mesh(item, o)), 1000)
 
+    def test_color_3mf(self):
+        import tempfile, zipfile
+        o = dict(kind="fach", width=300.0, height=200.0, thick=4.0, depth=0.6, radius=20.0,
+                 border=True, holes=True, f_box=40.0, f_vb=30.0, f_brand=22.0,
+                 format="3mf", fil_plate=1, fil_text=2)
+        item = L.parse_fach_lines("C 05 | 11-15 | OETIKER")[0]
+        plate, inlay = L.build_sign_parts(item, o)
+        # Einlage füllt die Vertiefung exakt, keine Überlappung
+        self.assertAlmostEqual((plate ^ inlay).volume(), 0.0, places=3)
+        with tempfile.TemporaryDirectory() as d:
+            path = d + "/t.3mf"
+            L.App.write_sign_file(path, item, o)
+            with zipfile.ZipFile(path) as z:
+                cfg = z.read("Metadata/model_settings.config").decode()
+                self.assertIn("3D/Objects/object_1.model", z.namelist())
+        self.assertIn('value="Schrift"', cfg)
+        self.assertEqual(cfg.count('key="extruder" value="2"'), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

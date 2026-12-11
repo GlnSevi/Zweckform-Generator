@@ -7,7 +7,8 @@ GUI (tkinter) mit Vorschau und Direktdruck über Windows GDI (pywin32),
 damit die Positionen millimetergenau auf dem Etikettenbogen landen.
 
 Zweiter Reiter „Regalschilder (3D-Druck)“: große Schilder (Standard
-300 × 300 mm) zur Regal-Markierung als STL-Datei für den 3D-Drucker.
+300 × 300 mm) zur Regal-Markierung als farbige 3MF (Bambu Studio /
+OrcaSlicer: Platte und Schrift-Einlage je eigenes Filament) oder als STL.
 Die Zahl wird als Vertiefung in die Platte eingelassen, damit sie sich
 nach dem Druck sauber ausmalen bzw. per Filamentwechsel einfärben lässt.
 """
@@ -488,6 +489,18 @@ def build_sign_mesh(text, o):
     Das Netz ist dadurch garantiert wasserdicht und alle Konturen geschlossen –
     wichtig, damit der Slicer die Vertiefung sauber zum Einfärben druckt.
     """
+    plate, _ = build_sign_parts(text, o)
+    verts, faces = manifold_arrays(plate)
+    return [(tuple(verts[i0]), tuple(verts[i1]), tuple(verts[i2])) for i0, i1, i2 in faces]
+
+
+def build_sign_parts(text, o):
+    """Platte (mit Vertiefung) und Schrift-Einlage als zwei Volumenkörper.
+
+    Die Einlage füllt die Vertiefung genau aus (bündig mit der Oberfläche) –
+    in der 3MF bekommt sie ein eigenes Filament, so ist die Schrift schon
+    beim Öffnen im Slicer richtig gefärbt.
+    """
     w, h, t = o["width"], o["height"], o["thick"]
     depth = min(o["depth"], t - SIGN_MIN_FLOOR)
 
@@ -495,23 +508,129 @@ def build_sign_mesh(text, o):
         return m3d.CrossSection([np.asarray(c, dtype=np.float64) for c in contours],
                                 m3d.FillRule.EvenOdd)
 
-    plate = cross_section([rounded_rect(0.0, 0.0, w, h, o["radius"])]
-                          + sign_hole_contours(o)).extrude(t)
+    outline = cross_section([rounded_rect(0.0, 0.0, w, h, o["radius"])]
+                            + sign_hole_contours(o))
+    plate = outline.extrude(t)
+    inlay = None
 
     engrave = sign_engrave_contours(text, o) if depth > 0 else []
     if engrave:
-        cutter = cross_section(engrave).extrude(depth + 1.0)   # ragt oben 1 mm heraus
+        shape = cross_section(engrave) ^ outline
+        cutter = shape.extrude(depth + 1.0)               # ragt oben 1 mm heraus
         plate = plate - cutter.translate((0.0, 0.0, t - depth))
+        inlay = shape.extrude(depth).translate((0.0, 0.0, t - depth))
+        if inlay.is_empty():
+            inlay = None
 
-    if plate.is_empty() or plate.status() != m3d.Error.NoError:
-        raise RuntimeError("Boolesche Verrechnung ergab ein ungültiges Netz.")
+    for body in (plate, inlay):
+        if body is not None and (body.is_empty() or body.status() != m3d.Error.NoError):
+            raise RuntimeError("Boolesche Verrechnung ergab ein ungültiges Netz.")
+    return plate, inlay
 
-    mesh = plate.to_mesh()
+
+def manifold_arrays(body):
+    mesh = body.to_mesh()
     verts = np.asarray(mesh.vert_properties, dtype=np.float64)[:, :3]
-    tris = []
-    for i0, i1, i2 in np.asarray(mesh.tri_verts):
-        tris.append((tuple(verts[i0]), tuple(verts[i1]), tuple(verts[i2])))
-    return tris
+    return verts, np.asarray(mesh.tri_verts, dtype=np.int64)
+
+
+# ---------------------------------------------------------------- 3MF (Bambu Studio / OrcaSlicer)
+BED_CENTER = 175.0          # mm: Platzierung auf dem Druckbett (Mitte eines 350er-Betts)
+
+
+def write_color_3mf(path, name, parts):
+    """Farbige 3MF im Projektformat von Bambu Studio / OrcaSlicer schreiben.
+
+    parts: Liste von (teilname, manifold, filament_nr, farbe_hex). Alle Teile
+    bilden EIN Objekt; jedes Teil ist im Slicer fest einem Filament
+    zugeordnet (model_settings.config) – nichts muss mehr eingefärbt werden.
+    """
+    import uuid
+    import zipfile
+    from xml.sax.saxutils import escape, quoteattr
+
+    parts = [p for p in parts if p[1] is not None]
+    # um den Ursprung zentrieren, das Bett-Offset kommt in die Build-Transformation
+    allv = np.vstack([manifold_arrays(p[1])[0] for p in parts])
+    lo, hi = allv.min(axis=0), allv.max(axis=0)
+    shift = np.array([-(lo[0] + hi[0]) / 2, -(lo[1] + hi[1]) / 2, -lo[2]])
+
+    ns = ('xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" '
+          'xmlns:BambuStudio="http://schemas.bambulab.com/package/2021" '
+          'xmlns:p="http://schemas.microsoft.com/3dmanufacturing/production/2015/06" '
+          'requiredextensions="p"')
+    obj_file = "/3D/Objects/object_1.model"
+    main_id = len(parts) + 1
+
+    sub = [f'<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="en-US" {ns}>\n'
+           ' <metadata name="BambuStudio:3mfVersion">1</metadata>\n <resources>\n']
+    for i, (pname, body, _fil, color) in enumerate(parts, start=1):
+        verts, faces = manifold_arrays(body)
+        verts = verts + shift
+        sub.append(f'  <object id="{i}" p:UUID="{uuid.uuid4()}" type="model">\n   <mesh>\n    <vertices>\n')
+        sub.extend(f'     <vertex x="{x:.4f}" y="{y:.4f}" z="{z:.4f}"/>\n' for x, y, z in verts)
+        sub.append('    </vertices>\n    <triangles>\n')
+        sub.extend(f'     <triangle v1="{a}" v2="{b}" v3="{c}"/>\n' for a, b, c in faces)
+        sub.append('    </triangles>\n   </mesh>\n  </object>\n')
+    sub.append(' </resources>\n</model>\n')
+
+    comps = "".join(f'    <component p:path="{obj_file}" objectid="{i}" p:UUID="{uuid.uuid4()}" '
+                    f'transform="1 0 0 0 1 0 0 0 1 0 0 0"/>\n' for i in range(1, len(parts) + 1))
+    place = f"1 0 0 0 1 0 0 0 1 {BED_CENTER:g} {BED_CENTER:g} 0"
+    main = (f'<?xml version="1.0" encoding="UTF-8"?>\n<model unit="millimeter" xml:lang="en-US" {ns}>\n'
+            ' <metadata name="Application">BambuStudio-02.06.00.51</metadata>\n'
+            ' <metadata name="BambuStudio:3mfVersion">1</metadata>\n'
+            f' <metadata name="Title">{escape(name)}</metadata>\n'
+            ' <resources>\n'
+            f'  <object id="{main_id}" p:UUID="{uuid.uuid4()}" type="model">\n   <components>\n'
+            f'{comps}   </components>\n  </object>\n </resources>\n'
+            f' <build p:UUID="{uuid.uuid4()}">\n'
+            f'  <item objectid="{main_id}" p:UUID="{uuid.uuid4()}" transform="{place}" printable="1"/>\n'
+            ' </build>\n</model>\n')
+
+    first_fil = parts[0][2]
+    settings = ['<?xml version="1.0" encoding="UTF-8"?>\n<config>\n'
+                f'  <object id="{main_id}">\n'
+                f'    <metadata key="name" value={quoteattr(name)}/>\n'
+                f'    <metadata key="extruder" value="{first_fil}"/>\n']
+    for i, (pname, _body, fil, _color) in enumerate(parts, start=1):
+        settings.append(f'    <part id="{i}" subtype="normal_part">\n'
+                        f'      <metadata key="name" value={quoteattr(pname)}/>\n'
+                        '      <metadata key="matrix" value="1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"/>\n'
+                        f'      <metadata key="extruder" value="{fil}"/>\n'
+                        '    </part>\n')
+    settings.append('  </object>\n  <plate>\n'
+                    '    <metadata key="plater_id" value="1"/>\n'
+                    '    <metadata key="plater_name" value=""/>\n'
+                    '    <metadata key="locked" value="false"/>\n'
+                    '    <model_instance>\n'
+                    f'      <metadata key="object_id" value="{main_id}"/>\n'
+                    '      <metadata key="instance_id" value="0"/>\n'
+                    '    </model_instance>\n  </plate>\n'
+                    f'  <assemble>\n   <assemble_item object_id="{main_id}" instance_id="0" '
+                    f'transform="{place}" offset="0 0 0" />\n  </assemble>\n</config>\n')
+
+    content_types = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+                     '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">\n'
+                     ' <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>\n'
+                     ' <Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>\n'
+                     '</Types>\n')
+    rels = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n'
+            ' <Relationship Target="/3D/3dmodel.model" Id="rel-1" '
+            'Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>\n</Relationships>\n')
+    model_rels = ('<?xml version="1.0" encoding="UTF-8"?>\n'
+                  '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">\n'
+                  f' <Relationship Target="{obj_file}" Id="rel-1" '
+                  'Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>\n</Relationships>\n')
+
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", content_types)
+        z.writestr("_rels/.rels", rels)
+        z.writestr("3D/3dmodel.model", main)
+        z.writestr("3D/_rels/3dmodel.model.rels", model_rels)
+        z.writestr(obj_file.lstrip("/"), "".join(sub))
+        z.writestr("Metadata/model_settings.config", "".join(settings))
 
 
 def write_binary_stl(path, tris):
@@ -732,6 +851,9 @@ class App(tk.Tk):
             "s_holes":  tk.BooleanVar(value=True),
             # Schildart: „zahl“ = große Zahl, „fach“ = Kasten / von–bis / Marke
             "s_kind":   tk.StringVar(value="zahl"),
+            "s_format": tk.StringVar(value="3mf"),    # „3mf“ farbig oder „stl“
+            "s_fil_plate": tk.StringVar(value="1"),
+            "s_fil_text":  tk.StringVar(value="2"),
             "f_width":  tk.StringVar(value="300"),
             "f_height": tk.StringVar(value="200"),
             "f_box":    tk.StringVar(value="40"),
@@ -965,9 +1087,9 @@ class App(tk.Tk):
         form.grid(row=0, column=0, sticky="ns")
         r = 0
 
-        ttk.Label(form, text="Schilder zum Markieren der Regale – als STL-Datei "
-                             "für den 3D-Drucker. Schrift wird vertieft eingelassen "
-                             "und lässt sich so sauber einfärben.",
+        ttk.Label(form, text="Schilder zum Markieren der Regale für den 3D-Drucker – "
+                             "als farbige 3MF (Platte und Schrift schon den Filamenten "
+                             "zugeordnet) oder als STL.",
                   wraplength=280, foreground="#444").grid(row=r, column=0, sticky="w"); r += 1
 
         kind_row = ttk.Frame(form)
@@ -1039,22 +1161,36 @@ class App(tk.Tk):
             ("Dicke", "s_thick", 5, None),
             ("Vertiefung", "s_depth", 5, None)])
 
-        ttk.Label(form, text="Tipp: 0,6 mm Vertiefung = 3 Druckschichten à 0,2 mm – "
-                             "ideal zum Ausmalen oder für einen Filament-Farbwechsel. "
-                             "Weniger als eine Schichthöhe (ca. 0,2 mm) ist im Druck "
-                             "nicht sichtbar.",
-                  wraplength=280, foreground="#777").grid(row=r, column=0, sticky="w", pady=(4, 0)); r += 1
+        ttk.Label(form, text="Tipp: 0,6 mm = 3 Druckschichten à 0,2 mm.",
+                  foreground="#777").grid(row=r, column=0, sticky="w", pady=(4, 0)); r += 1
 
         ttk.Checkbutton(form, text="Rahmen mit einfräsen (wie auf den Etiketten)",
                         variable=self.svars["s_border"]).grid(row=r, column=0, sticky="w", pady=(8, 0)); r += 1
         ttk.Checkbutton(form, text=f"Lochung oben: 2 Löcher (Ø {fmt(SIGN_HOLE_D)} mm) in den Ecken",
                         variable=self.svars["s_holes"]).grid(row=r, column=0, sticky="w", pady=(4, 0)); r += 1
 
+        ttk.Label(form, text="Dateiformat:").grid(row=r, column=0, sticky="w", pady=(10, 1)); r += 1
+        fmt_row = ttk.Frame(form)
+        fmt_row.grid(row=r, column=0, sticky="w"); r += 1
+        ttk.Radiobutton(fmt_row, text="3MF farbig (Orca / Bambu)", value="3mf",
+                        variable=self.svars["s_format"]).pack(side="left")
+        ttk.Radiobutton(fmt_row, text="STL einfarbig", value="stl",
+                        variable=self.svars["s_format"]).pack(side="left", padx=(10, 0))
+        self.fil_row = ttk.Frame(form)
+        self.fil_row.grid(row=r, column=0, sticky="w", pady=(4, 0)); r += 1
+        ttk.Label(self.fil_row, text="Filament Platte").pack(side="left", padx=(0, 3))
+        ttk.Spinbox(self.fil_row, from_=1, to=32, width=3,
+                    textvariable=self.svars["s_fil_plate"]).pack(side="left", padx=(0, 10))
+        ttk.Label(self.fil_row, text="Schrift").pack(side="left", padx=(0, 3))
+        ttk.Spinbox(self.fil_row, from_=1, to=32, width=3,
+                    textvariable=self.svars["s_fil_text"]).pack(side="left")
+
         self.sign_info = ttk.Label(form, text="", wraplength=280, foreground="#444")
         self.sign_info.grid(row=r, column=0, sticky="w", pady=(10, 6)); r += 1
 
-        ttk.Button(form, text="💾 STL-Datei(en) erstellen…",
-                   command=self.do_export_stl).grid(row=r, column=0, sticky="w"); r += 1
+        self.export_btn = ttk.Button(form, text="💾 Datei(en) erstellen…",
+                                     command=self.do_export_stl)
+        self.export_btn.grid(row=r, column=0, sticky="w"); r += 1
 
         # ---------------- Vorschau
         right = ttk.Frame(parent, padding=(0, 12, 12, 12))
@@ -1106,12 +1242,20 @@ class App(tk.Tk):
             "radius": max(0.0, parse_float(g["s_radius"].get(), 20.0)),
             "border": bool(g["s_border"].get()),
             "holes":  bool(g["s_holes"].get()),
+            "format": "stl" if g["s_format"].get() == "stl" else "3mf",
+            "fil_plate": max(1, min(32, parse_int(g["s_fil_plate"].get(), 1))),
+            "fil_text":  max(1, min(32, parse_int(g["s_fil_text"].get(), 2))),
         }
 
     def refresh_signs(self):
         o = self.sign_opts()
         if hasattr(self, "zahl_frame"):
             self.update_sign_kind()
+        if hasattr(self, "fil_row"):
+            if o["format"] == "3mf":
+                self.fil_row.grid()
+            else:
+                self.fil_row.grid_remove()
         if o["kind"] == "fach":
             raw = (self.fach_text.get("1.0", "end") if hasattr(self, "fach_text")
                    else self.fach_saved)
@@ -1123,7 +1267,11 @@ class App(tk.Tk):
 
         depth = min(o["depth"], o["thick"] - SIGN_MIN_FLOOR)
         lines = [f"{len(self.sign_texts)} Schild(er) à "
-                 f"{fmt(o['width'])} × {fmt(o['height'])} mm – je eine STL-Datei."]
+                 f"{fmt(o['width'])} × {fmt(o['height'])} mm – je eine "
+                 f"{o['format'].upper()}-Datei."]
+        if o["format"] == "3mf" and o["fil_plate"] == o["fil_text"]:
+            lines.append("⚠ Platte und Schrift haben dasselbe Filament – "
+                         "die Schrift wäre dann nicht farbig.")
         if o["depth"] > depth:
             lines.append(f"Hinweis: Vertiefung wird auf {fmt(depth)} mm begrenzt, "
                          f"damit ein Restboden von {fmt(SIGN_MIN_FLOOR)} mm bleibt.")
@@ -1186,15 +1334,27 @@ class App(tk.Tk):
         depth = min(o["depth"], o["thick"] - SIGN_MIN_FLOOR)
         extra = f" · 2 Löcher Ø {fmt(SIGN_HOLE_D)} mm" if o["holes"] else ""
         self.sign_caption.config(
-            text=f"{self.sign_filename(text)} · {fmt(o['width'])} × {fmt(o['height'])} × "
-                 f"{fmt(o['thick'])} mm · Schrift {fmt(depth)} mm vertieft{extra}")
+            text=f"{self.sign_filename(text, o['format'])} · {fmt(o['width'])} × "
+                 f"{fmt(o['height'])} × {fmt(o['thick'])} mm · Schrift {fmt(depth)} mm"
+                 f"{' eingelegt' if o['format'] == '3mf' else ' vertieft'}{extra}")
 
     @staticmethod
-    def sign_filename(text):
+    def sign_filename(text, ext="stl"):
         if isinstance(text, dict):
-            return f"Fachschild_{fach_file_stem(text)}.stl"
+            return f"Fachschild_{fach_file_stem(text)}.{ext}"
         clean = re.sub(r"[^A-Za-z0-9_-]+", "", text) or "Schild"
-        return f"Regalschild_{clean}.stl"
+        return f"Regalschild_{clean}.{ext}"
+
+    @staticmethod
+    def write_sign_file(path, text, o):
+        """Ein Schild als STL (einfarbig) oder farbige 3MF schreiben."""
+        if o["format"] == "stl":
+            write_binary_stl(path, build_sign_mesh(text, o))
+            return
+        plate, inlay = build_sign_parts(text, o)
+        name = os.path.splitext(os.path.basename(path))[0]
+        write_color_3mf(path, name, [("Platte", plate, o["fil_plate"], "#FFCC00"),
+                                     ("Schrift", inlay, o["fil_text"], "#000000")])
 
     def do_export_stl(self):
         if win32gui is None:
@@ -1211,25 +1371,29 @@ class App(tk.Tk):
             messagebox.showerror(APP_TITLE, "Keine Schilder – bitte den Zahlenbereich "
                                             "bzw. die Zeilen prüfen.")
             return
-        filename = self.sign_filename
+        ext = o["format"]
+        label = "3MF-Datei" if ext == "3mf" else "STL-Datei"
+
+        def filename(t):
+            return self.sign_filename(t, ext)
 
         if len(texts) == 1:
             path = filedialog.asksaveasfilename(
-                title="STL-Datei speichern", defaultextension=".stl",
-                filetypes=[("STL-Datei", "*.stl")], initialfile=filename(texts[0]))
+                title=f"{label} speichern", defaultextension=f".{ext}",
+                filetypes=[(label, f"*.{ext}")], initialfile=filename(texts[0]))
             if not path:
                 return
             targets = [(texts[0], path)]
         else:
             folder = filedialog.askdirectory(
-                title=f"Ordner für {len(texts)} STL-Dateien wählen")
+                title=f"Ordner für {len(texts)} {label}en wählen")
             if not folder:
                 return
             targets, used = [], set()
             for t in texts:
                 name, n = filename(t), 2
                 while name.lower() in used:            # gleiche Namen nicht überschreiben
-                    name = filename(t)[:-4] + f"_{n}.stl"
+                    name = filename(t)[:-(len(ext) + 1)] + f"_{n}.{ext}"
                     n += 1
                 used.add(name.lower())
                 targets.append((t, os.path.join(folder, name)))
@@ -1238,22 +1402,27 @@ class App(tk.Tk):
         self.update_idletasks()
         try:
             for text, path in targets:
-                write_binary_stl(path, build_sign_mesh(text, o))
+                self.write_sign_file(path, text, o)
         except Exception as exc:
-            messagebox.showerror(APP_TITLE, f"STL konnte nicht erstellt werden:\n{exc}")
+            messagebox.showerror(APP_TITLE, f"{label} konnte nicht erstellt werden:\n{exc}")
             return
         finally:
             self.config(cursor="")
 
         depth = min(o["depth"], o["thick"] - SIGN_MIN_FLOOR)
         where = targets[0][1] if len(targets) == 1 else os.path.dirname(targets[0][1])
-        messagebox.showinfo(
-            APP_TITLE,
-            f"{len(targets)} STL-Datei(en) erstellt:\n{where}\n\n"
-            "Zum Drucken einfach im Slicer (z. B. OrcaSlicer) öffnen.\n"
-            f"Tipp: Filament-Farbwechsel bei {fmt(o['thick'] - depth)} mm Höhe – "
-            "dann bekommt die Deckfläche eine andere Farbe und die vertiefte "
-            "Zahl bleibt in der Grundfarbe stehen.")
+        if ext == "3mf":
+            tip = (f"Platte = Filament {o['fil_plate']}, Schrift = Filament {o['fil_text']} – "
+                   "schon zugeordnet. Einfach in OrcaSlicer oder Bambu Studio öffnen "
+                   "und die Farben im Mehrfarb-System entsprechend belegen.\n"
+                   "(Hinweis „nur Geometriedaten geladen“ ist normal: Drucker- und "
+                   "Filament-Profile bleiben deine eigenen.)")
+        else:
+            tip = ("Zum Drucken einfach im Slicer (z. B. OrcaSlicer) öffnen.\n"
+                   f"Tipp: Filament-Farbwechsel bei {fmt(o['thick'] - depth)} mm Höhe – "
+                   "dann bekommt die Deckfläche eine andere Farbe und die vertiefte "
+                   "Schrift bleibt in der Grundfarbe stehen.")
+        messagebox.showinfo(APP_TITLE, f"{len(targets)} {label}(en) erstellt:\n{where}\n\n{tip}")
 
     # ---------------- Drucker
     @staticmethod

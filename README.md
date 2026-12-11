@@ -57,15 +57,21 @@ Oben umschaltbar: **Serie (Buchstabe + Zahlen)** oder **Freitext**.
 ## Reiter „Regalschilder (3D-Druck)“
 
 Große Schilder (Standard **300 × 300 mm**) zum Markieren der Regale von der
-Seite – als **STL-Datei** für den 3D-Drucker:
+Seite – als **farbige 3MF** (Standard) oder **STL-Datei** für den 3D-Drucker:
 
+- **3MF farbig (Orca / Bambu)**: Platte und Schrift sind zwei Teile eines
+  Objekts und schon den Filamenten zugeordnet (Standard: Platte = Filament 1,
+  Schrift = Filament 2, im Programm einstellbar). Die Schrift liegt bündig in
+  der Platte (Standard **0,6 mm** tief). Datei in **OrcaSlicer** oder
+  **Bambu Studio** öffnen – nichts muss mehr eingefärbt werden; im
+  Mehrfarb-System (AMS o. ä.) nur die Farben passend belegen. Der Hinweis
+  „nur Geometriedaten geladen“ ist normal: Drucker- und Filament-Profile
+  bleiben die eigenen.
+- **STL einfarbig**: wie bisher, Schrift vertieft – zum Ausmalen oder für
+  einen Filamentwechsel auf der angezeigten Höhe
 - **Buchstabe davor (optional)** + **Zahl von–bis** – je Zahl entsteht ein
   Schild (z. B. `K01` … `K20`); bei mehreren Schildern wird ein Ordner gewählt
-  und jede Datei einzeln abgelegt (`Regalschild_K01.stl` …)
-- Die Zahl wird **vertieft in die Platte eingelassen** (Standard **0,6 mm**),
-  damit sie sich sauber **einfärben** lässt: entweder ausmalen (Lackstift)
-  oder beim Druck das **Filament wechseln**, sobald der Boden der Vertiefung
-  erreicht ist – die passende Höhe zeigt das Programm nach dem Erstellen an
+  und jede Datei einzeln abgelegt (`Regalschild_K01.3mf` …)
 - **Rahmen mit einfräsen**: umlaufender Rahmen im Stil der Papier-Etiketten
 - **Abgerundete Ecken**: Radius frei einstellbar (Standard 20 mm, 0 = eckig)
 - **Lochung oben** (abschaltbar): 2 Löcher (Ø 6 mm) in den oberen Ecken zum
@@ -75,7 +81,7 @@ Seite – als **STL-Datei** für den 3D-Drucker:
   wie das fertige Schild)
 - Hinweis: Vertiefungen **unter ca. 0,2 mm** (eine Druckschicht) sind im
   fertigen Druck nicht sichtbar – das Programm warnt in dem Fall
-- Die STL-Datei einfach im Slicer öffnen (z. B. **OrcaSlicer**) und drucken
+- Die Datei einfach im Slicer öffnen (z. B. **OrcaSlicer**) und drucken
 
 ### Schildart „Fach-Schild (Kasten, von–bis, Marke)“
 
@@ -89,7 +95,7 @@ Oben umschaltbar zwischen **Große Zahl** und **Fach-Schild**. Das Fach-Schild
 Eingabe **je Zeile ein Schild**: `Kasten | von-bis | Marke`, z. B.
 `C 05 | 11-15 | OETIKER` oder `C 06 | 1 bis 10` (von–bis und Marke dürfen fehlen).
 Schrifthöhe je Zeile einstellbar; zu lange Texte werden passend verkleinert.
-Dateiname: `Fachschild_C05_11-15.stl`.
+Dateiname: `Fachschild_C05_11-15.3mf` (bzw. `.stl`).
 
 ## Reiter „Frei / Excel“
 
